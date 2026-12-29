@@ -1,0 +1,136 @@
+name: Cross-family review gate
+description: >-
+  Fail-closed gate that requires a code-review receipt from a different model
+  family than the PR author, with dual review for redline paths. Runs on
+  pull_request_target and never executes PR head code. Strict mode (default)
+  only trusts an HMAC-SHA256-signed receipt.
+author: fish-work
+
+inputs:
+  policy-file:
+    description: >-
+      Path to a review policy file inside the trusted base checkout (workspace).
+      Mutually exclusive with policy-from-base.
+    required: false
+    default: ""
+  policy-from-base:
+    description: >-
+      Trusted path of the policy inside the base commit, read with
+      "git show <base>:<path>". Leave as the default so a PR cannot weaken its
+      own policy. Set to "" to auto-detect the first of
+      .github/review-policy.json, .forgejo/review-policy.json, review-policy.json.
+    required: false
+    default: ".github/review-policy.json"
+  max-unapproved-lines:
+    description: Optional override of policy max_unapproved_lines (trusted workflow config only).
+    required: false
+    default: ""
+  format:
+    description: Output format of the gate log ("json" or "text").
+    required: false
+    default: "text"
+  trust-mode:
+    description: >-
+      "strict" (default) requires an HMAC-SHA256-signed receipt
+      (attestation_sig). "advisory" trusts the unsigned PR body receipt
+      (local / collaboration runs only).
+    required: false
+    default: "strict"
+  hmac-key-env:
+    description: >-
+      Name of the workflow environment variable holding the HMAC-SHA256 key
+      used to verify attestation_sig (default REVIEW_GATE_HMAC_KEY).
+    required: false
+    default: "REVIEW_GATE_HMAC_KEY"
+
+outputs:
+  ok:
+    description: The string "true" when the gate passed, otherwise "false".
+    value: ${{ steps.gate.outputs.ok }}
+  summary-json:
+    description: Full JSON report of the gate run (also produced on failure).
+    value: ${{ steps.gate.outputs.summary-json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check out trusted base commit (never the PR head)
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ github.event.pull_request.base.repo.full_name }}
+        ref: ${{ github.event.pull_request.base.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Fetch PR head commit (objects only, nothing is executed)
+      shell: bash
+      env:
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        SERVER_URL: ${{ github.server_url }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Temporary Basic auth header scoped to this step only; nothing is written to .git/config.
+        token_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+        export GIT_CONFIG_COUNT=1
+        export GIT_CONFIG_KEY_0="http.${SERVER_URL}/.extraheader"
+        export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${token_b64}"
+        if ! git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/review-gate/head"; then
+          git fetch --no-tags origin "+${HEAD_SHA}:refs/review-gate/head"
+        fi
+
+    - name: Run cross-family review gate
+      id: gate
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}/src
+        PYTHONDONTWRITEBYTECODE: "1"
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        SUMMARY_FILE: ${{ runner.temp }}/review-gate-summary.json
+        INPUT_POLICY_FILE: ${{ inputs.policy-file }}
+        INPUT_POLICY_FROM_BASE: ${{ inputs.policy-from-base }}
+        INPUT_MAX_UNAPPROVED_LINES: ${{ inputs.max-unapproved-lines }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_TRUST_MODE: ${{ inputs.trust-mode }}
+        INPUT_HMAC_KEY_ENV: ${{ inputs.hmac-key-env }}
+      run: |
+        args=(
+          --repo-dir "$GITHUB_WORKSPACE"
+          --base-sha "$BASE_SHA"
+          --head-sha "$HEAD_SHA"
+          --event-path "$GITHUB_EVENT_PATH"
+          --format "$INPUT_FORMAT"
+          --trust-mode "$INPUT_TRUST_MODE"
+          --hmac-key-env "$INPUT_HMAC_KEY_ENV"
+          --summary-out "$SUMMARY_FILE"
+        )
+        if [ -n "$INPUT_POLICY_FILE" ]; then
+          args+=(--policy-file "$INPUT_POLICY_FILE")
+        elif [ -n "$INPUT_POLICY_FROM_BASE" ]; then
+          args+=(--policy-from-base "$INPUT_POLICY_FROM_BASE")
+        else
+          args+=(--policy-from-base)
+        fi
+        if [ -n "$INPUT_MAX_UNAPPROVED_LINES" ]; then
+          args+=(--max-unapproved-lines "$INPUT_MAX_UNAPPROVED_LINES")
+        fi
+        # Workflow commands emitted after this token are ignored until the matching
+        # token re-enables them, so PR-controlled text cannot forge commands.
+        stop_token="stop-review-gate-$(python3 -B -c 'import secrets; print(secrets.token_hex(16))')"
+        echo "::stop-commands::${stop_token}"
+        set +e
+        python3 -B -m review_gate.cli "${args[@]}"
+        status=$?
+        set -e
+        echo "::${stop_token}::"
+        test -s "$SUMMARY_FILE" || status=1
+        delimiter="review-gate-$(python3 -B -c 'import secrets; print(secrets.token_hex(16))')"
+        {
+          echo "ok=$([ "$status" -eq 0 ] && echo true || echo false)"
+          echo "summary-json<<${delimiter}"
+          cat "$SUMMARY_FILE"
+          echo "${delimiter}"
+        } >> "$GITHUB_OUTPUT"
+        echo "Gate exit code: $status (0 PASS, 1 BLOCK, 2 usage error)"
+        exit "$status"

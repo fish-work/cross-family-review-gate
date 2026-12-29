@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "allowed_families": [
+    "openai",
+    "anthropic",
+    "google",
+    "deepseek",
+    "zhipu",
+    "qwen",
+    "meta",
+    "human"
+  ],
+  "forbidden_author_families": [],
+  "redline_r1_forbidden_families": [],
+  "active_final_reviewers": [
+    "claude-opus",
+    "o3-pro",
+    "gemini-pro",
+    "human-security-lead"
+  ],
+  "legacy_final_reviewers": [],
+  "max_unapproved_lines": 400,
+  "redline_prefixes": [
+    ".github/",
+    ".forgejo/",
+    "migrations/",
+    "security/",
+    "auth/",
+    "deploy/",
+    "infra/"
+  ],
+  "redline_segments": [
+    "auth",
+    "security",
+    "policy",
+    "migration",
+    "secret",
+    "privacy",
+    "guard",
+    "delete"
+  ],
+  "redline_basenames": [
+    "pyproject.toml",
+    "ruff.toml",
+    ".ruff.toml",
+    "pytest.ini",
+    ".gitattributes",
+    "agents.md",
+    "claude.md"
+  ],
+  "redline_deploy_suffixes": [
+    ".plist",
+    ".service",
+    ".timer",
+    ".dockerfile"
+  ],
+  "trust_mode": "strict"
+}
