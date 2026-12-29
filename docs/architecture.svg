@@ -39,7 +39,7 @@
   <rect x="36" y="60" width="198" height="76" fill="#FFFFFF" stroke="#BF4520" stroke-width="1.2" rx="6" />
   <text x="135" y="84" text-anchor="middle" font-family="PingFang SC, -apple-system, sans-serif" font-size="12.5" font-weight="600" fill="#1F242D">PR Review Receipt</text>
   <text x="135" y="104" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#5A6270">author_family / reviewer</text>
-  <text x="135" y="122" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#5A6270">full head_sha / attestation_sig</text>
+  <text x="135" y="122" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="9.4" fill="#5A6270">full head_sha / attestation_sig</text>
 
   <!-- Node 2: PR Git Objects -->
   <rect x="36" y="154" width="198" height="76" fill="#FFFFFF" stroke="#BF4520" stroke-width="1.2" rx="6" />
@@ -80,5 +80,5 @@
 
   <!-- Layer 6: Legend -->
   <rect x="20" y="274" width="940" height="46" fill="#FFFFFF" stroke="#DCD6CA" rx="6" />
-  <text x="42" y="301" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#1F242D">0 runtime deps · Python 3.11+ stdlib only · Blocks same-family self-review, stale SHAs, unsigned receipts, .gitattributes spoofing &amp; unapproved redline edits</text>
+  <text x="490" y="301" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.2" fill="#1F242D">0 runtime deps · Python 3.11+ stdlib only · Blocks self-review, stale SHAs, unsigned receipts, .gitattributes spoofing &amp; unapproved redlines</text>
 </svg>
