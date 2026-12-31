@@ -20,7 +20,7 @@ Prompt instructions like *"please be strict"* don't enforce governance. Server-s
 
 `cross-family-review-gate` enforces five deterministic invariants at **zero token cost**:
 
-1. **No Same-Family Self-Review**: `author_family != reviewer_family` (e.g., `openai`, `anthropic`, `google`, `deepseek`, `zhipu`, `qwen`, `meta`, `human`); `reviewer`, `author_id` and `reviewer_id` are required, `reviewer_id` must differ from `author_id`, and the final reviewer must differ from both the first reviewer and the author.
+1. **No Same-Family Self-Review**: `author_family != reviewer_family` (e.g., `openai`, `anthropic`, `google`, `deepseek`, `zhipu`, `qwen`, `human`); `reviewer`, `author_id` and `reviewer_id` are required, `reviewer_id` must differ from `author_id`, and the final reviewer must differ from both the first reviewer and the author.
 2. **No Self-Signed Receipts (`strict` mode, the default)**: a receipt pasted into the PR body is untrusted text. The gate only accepts it when `attestation_sig` is the HMAC-SHA256 of a canonical JSON payload that binds **every receipt field** (`head_sha`, `author_family`, `author_id`, `reviewer`, `reviewer_id`, `reviewer_family`, `verdict`, `p0`, `p1`, `p1_waiver_reason`, `final_reviewer`, `final_verdict`, `final_p0`, `final_p1`, `final_p1_waiver_reason`, `final_review_legacy_reason`, `approval_id`) together with the repository, PR number and policy digest, signed with the key in `REVIEW_GATE_HMAC_KEY` (constant-time compare). Any single-field edit after signing is rejected (`attestation_invalid`).
    `advisory` mode (`--trust-mode advisory` or `"trust_mode": "advisory"` in the policy) trusts the unsigned PR body for local trial runs only and is always reported as `"attested": false`.
 3. **No Stale Receipts**: `head_sha` in the receipt must be the **full 40-hex id** of the commit being merged — any new commit, rebase or short prefix invalidates old receipts.
@@ -61,7 +61,7 @@ jobs:
   review-gate:
     runs-on: ubuntu-latest
     steps:
-      - uses: fish-work/cross-family-review-gate@v0.1.0
+      - uses: fish-work/cross-family-review-gate@v0.2.0
         env:
           REVIEW_GATE_HMAC_KEY: ${{ secrets.REVIEW_GATE_HMAC_KEY }}
         with:
@@ -79,8 +79,8 @@ Run `cross-family-review-gate --print-receipt-template` locally. The reviewer bo
 REVIEW_GATE_HMAC_KEY="$REVIEW_GATE_HMAC_KEY" cross-family-review-gate \
   --sign-receipt --repo owner/name --pr-number 42 \
   --head-sha 0123456789abcdef0123456789abcdef01234567 \
-  --author-family openai --author-id alice \
-  --reviewer claude-opus --reviewer-id review-bot --reviewer-family anthropic \
+  --author-family openai --author-id author-bot \
+  --reviewer reviewer-bot --reviewer-id review-bot --reviewer-family anthropic \
   --verdict PASS --p0 0 --p1 0 \
   --repo-dir . --base-sha "$BASE_SHA" --policy-from-base .github/review-policy.json
 ```
@@ -91,8 +91,8 @@ The printed block goes into the PR description:
 <!-- REVIEW-RECEIPT
 head_sha: 0123456789abcdef0123456789abcdef01234567
 author_family: openai
-author_id: alice
-reviewer: claude-opus
+author_id: author-bot
+reviewer: reviewer-bot
 reviewer_id: review-bot
 reviewer_family: anthropic
 verdict: PASS
@@ -116,15 +116,15 @@ For redline PRs (e.g., touching `.github/`, `auth/`, `migrations/`, `deploy/`), 
 <!-- REVIEW-RECEIPT
 head_sha: 0123456789abcdef0123456789abcdef01234567
 author_family: deepseek
-author_id: bob
-reviewer: gpt-reviewer
+author_id: author-bot
+reviewer: reviewer-bot
 reviewer_id: review-bot
 reviewer_family: openai
 verdict: PASS
 p0: 0
 p1: 0
 p1_waiver_reason:
-final_reviewer: claude-opus
+final_reviewer: human-security-lead
 final_verdict: PASS
 final_p0: 0
 final_p1: 0
@@ -183,7 +183,9 @@ Exit codes:
 | `trust-mode` | `strict` | `strict` (HMAC-SHA256 attestation) or `advisory` |
 | `hmac-key-env` | `REVIEW_GATE_HMAC_KEY` | Env var holding the HMAC key |
 
-Outputs: `ok` (`"true"` / `"false"`) and `summary-json` (full report, written through a multi-line safe delimiter).
+Report inputs `sarif-out` and `html-report` are optional. See the upload example below.
+
+Outputs include `ok` (`"true"` / `"false"`) and `summary-json` (full report, written through a multi-line safe delimiter).
 
 ---
 
@@ -204,13 +206,55 @@ Outputs: `ok` (`"true"` / `"false"`) and `summary-json` (full report, written th
 | Workflow command injection through file names or receipt values | `::` / `##[` neutralised in text, JSON and `--summary-out`; `::stop-commands::` token wraps the gate call |
 | Credentials leak into `git` or `.git/config` | `persist-credentials: false`, step-scoped `GIT_CONFIG_*` header, strict environment allowlist for every `git` call |
 
-**Scope boundary (v0.1.0)**: the gate deterministically verifies the PR diff, HMAC-SHA256 receipt attestation, identity separation, and policy compliance. The HMAC key is a shared secret — rotate it and keep it only in protected CI secrets.
+**Scope boundary (v0.2.0)**: the gate deterministically verifies the PR diff, HMAC-SHA256 receipt attestation, identity separation, and policy compliance. The HMAC key is a shared secret — rotate it and keep it only in protected CI secrets.
 
 ---
 
-## Roadmap (`v0.2.0`)
+## GitHub Code Scanning and offline audits
 
-Platform-native **GitHub / Forgejo Reviews API attestation** (keyless mode: a review by a non-author account on the exact head commit, verified by the gate itself) is planned for `v0.2.0`.
+To publish results on both PASS and BLOCK, add `security-events: write` and `actions: read` to the workflow permissions above and replace the contents of `steps` with the following. Keep the trusted `pull_request_target` checkout. The upload identifies the PR head explicitly.
+
+```yaml
+      - uses: fish-work/cross-family-review-gate@v0.2.0
+        id: gate
+        env:
+          REVIEW_GATE_HMAC_KEY: ${{ secrets.REVIEW_GATE_HMAC_KEY }}
+        with:
+          sarif-out: ${{ runner.temp }}/gate.sarif
+          html-report: ${{ runner.temp }}/gate.html
+      - uses: github/codeql-action/upload-sarif@v4
+        if: ${{ !cancelled() && steps.gate.outputs.sarif-file != '' }}
+        with:
+          sarif_file: ${{ steps.gate.outputs.sarif-file }}
+          category: cross-family-review
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          sha: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.gate.outputs.html-report-file != '' }}
+        with:
+          name: review-audit
+          path: ${{ steps.gate.outputs.html-report-file }}
+```
+
+The optional `sarif-out` and `html-report` inputs take distinct, trusted paths in existing directories. Both default to empty. The action exposes the paths as `sarif-file` and `html-report-file`. Open the downloaded HTML directly offline to inspect the decision, receipt HMAC status, review roles, redline paths and next steps. Treat unverified reviewer details as claims. Limit artifact access because paths and waiver text may be sensitive.
+
+SARIF 2.1.0 uses stable `CFRG` rules, error severity in strict mode and notes in advisory mode. A pass produces no results. The first safe redline path or changed file anchors a finding. Early errors without a diff remain in SARIF and HTML but [GitHub needs a location to display an alert](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/sarif-support).
+
+## Keep a receipt ledger
+
+On a POSIX host with persistent storage, set `REVIEW_GATE_HMAC_KEY` for receipts and a separate protected `REVIEW_LEDGER_KEY` for the ledger. Run the first command for each PR event. Verify independently with the second.
+
+```bash
+cross-family-review-gate --event-path event.json --policy-from-base \
+  --sarif-out gate.sarif --html-report gate.html \
+  --append-ledger receipts.jsonl --ledger-hmac-key-env REVIEW_LEDGER_KEY
+cross-family-review-gate --verify-ledger receipts.jsonl \
+  --require-hmac --ledger-hmac-key-env REVIEW_LEDGER_KEY
+```
+
+Each append verifies existing entries under a file lock. The gate records both decisions, including block reason codes. Unavailable counts are null. The canonical JSON payload uses sorted keys, ASCII escapes and compact separators. SHA-256 and optional HMAC-SHA256 cover the same payload, excluding both digest fields. Keep the same key for the entire file. For an unsigned ledger, omit both ledger key flags and verify with `cross-family-review-gate --verify-ledger receipts.jsonl`.
+
+Verification returns `0` on success and `1` for missing, empty, malformed or mismatched records. Output failures also return `1`, even if the policy passed. Preserve the sibling `.lock` file with the ledger. It stores the latest hash to detect removal of complete trailing records. A standalone copy can verify internal links only. Keep the verified tip separately in protected storage to detect rollback of both files. Anyone able to rewrite an unsigned chain can recompute its hashes.
 
 ---
 

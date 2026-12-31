@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cross-family-review-gate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fail-closed CI gate that requires code review from a different model family than the PR author."
 license = "MIT"
 license-files = ["LICENSE"]

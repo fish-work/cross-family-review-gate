@@ -29,11 +29,15 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from review_gate.example_policy import render_example_policy
+from review_gate.html_report import render_html
+from review_gate.ledger import append_ledger, verify_ledger
+from review_gate.sarif import render_sarif
 
 EXIT_PASS = 0
 EXIT_BLOCK = 1
@@ -636,7 +640,7 @@ def _verdict_violations(
     p1_text = receipt[f"{prefix}p1"]
     if not re.fullmatch(r"[0-9]+", p1_text):
         fail(f"{prefix}p1_invalid", f"{label}p1 must be a non-negative integer, got {p1_text!r}")
-    elif int(p1_text) > 0 and not receipt[waiver_key]:
+    elif p1_text.strip("0") and not receipt[waiver_key]:
         fail(waiver_code, f"{waiver_key} is required when {prefix}p1 > 0")
 
 
@@ -838,6 +842,12 @@ final_review_legacy_reason, approval_id, attestation_sig.
     parser.add_argument(
         "--summary-out", help="always write the compact single-line JSON report to this path"
     )
+    parser.add_argument("--sarif-out", help="write a SARIF 2.1.0 scan")
+    parser.add_argument("--html-report", help="write a self-contained HTML audit report")
+    parser.add_argument("--append-ledger", help="append this decision to a JSONL ledger")
+    parser.add_argument("--verify-ledger", help="verify a JSONL ledger and exit")
+    parser.add_argument("--ledger-hmac-key-env", help="environment variable for the ledger key")
+    parser.add_argument("--require-hmac", action="store_true", help="require signed ledger entries")
     parser.add_argument(
         "--format", choices=("json", "text"), default="text", help="output format (default: text)"
     )
@@ -907,6 +917,7 @@ def _load_event(event_path: str) -> dict:
         "head_sha": head,
         "base_sha": base if isinstance(base, str) else "",
         "body": body,
+        "title": pr.get("title") if isinstance(pr.get("title"), str) else "",
         "repo": repo,
         "pr_number": number,
     }
@@ -932,7 +943,7 @@ def _resolve_policy(
     raise UsageError("one of --policy-file or --policy-from-base is required")
 
 
-def run_gate(args: argparse.Namespace) -> tuple[int, dict]:
+def run_gate(args: argparse.Namespace, audit: dict | None = None) -> tuple[int, dict]:
     repo_dir = Path(args.repo_dir)
     trust_mode = args.trust_mode or TRUST_STRICT  # refined by the policy below
     try:
@@ -947,19 +958,38 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict]:
             raise UsageError(f"head sha must be a full 40-hex commit id, got {head_sha!r}")
         if args.max_unapproved_lines is not None and args.max_unapproved_lines < 0:
             raise UsageError("--max-unapproved-lines must be >= 0")
+        if audit is not None:
+            number = event["pr_number"]
+            audit.update(
+                repo=event["repo"], title=event["title"], base_sha=base_sha, head_sha=head_sha,
+                pr_number=number if type(number) is int and number > 0 else None,
+            )
         policy = _resolve_policy(args, repo_dir, base_sha)
         if args.max_unapproved_lines is not None:
             policy = replace(policy, max_unapproved_lines=args.max_unapproved_lines)
         trust_mode = args.trust_mode or policy.trust_mode
+        if audit is not None:
+            audit.update(policy_sha256=policy.sha256, threshold=policy.max_unapproved_lines)
         if trust_mode == TRUST_ADVISORY:
             repo, pr_number = event["repo"], str(event["pr_number"])
         else:
             repo, pr_number = _require_event_identity(event)
         diff = collect_git_diff_stats(repo_dir, base_sha, head_sha)
+        if audit is not None:
+            audit.update(
+                files=diff.files,
+                changed_lines=diff.total_changed_lines,
+                redline_paths={p: rules for p in diff.paths if (rules := policy.redline_rules(p))},
+            )
         body_receipt: dict[str, str] | None = None
         body_error: GateError | None = None
         try:
             body_receipt = parse_review_receipt(event["body"])
+            if audit is not None:
+                for field in ("author_family", "reviewer_family", "reviewer", "final_reviewer",
+                              "approval_id", "p1_waiver_reason", "final_p1_waiver_reason",
+                              "final_review_legacy_reason"):
+                    audit[field] = body_receipt[field]
         except GateError as exc:
             body_error = exc
         hmac_key = None if trust_mode == TRUST_ADVISORY else _hmac_key(args.hmac_key_env)
@@ -1075,9 +1105,82 @@ def _render_text(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    """Replace a regular output file without ever writing through an existing link."""
+    try:
+        if path.is_symlink():
+            raise ValueError("refusing symlink output")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("output must be a regular file")
+        finally:
+            os.close(fd)
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp:
+            temp.write(text.encode("utf-8", "backslashreplace"))
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
 def write_summary(path: str, report: dict) -> None:
     """Write ``report`` as one compact, sorted, single-line JSON document."""
-    Path(path).write_text(_dump_safe_json(report, compact=True) + "\n", encoding="utf-8")
+    _atomic_write(Path(path), _dump_safe_json(report, compact=True) + "\n")
+
+
+def _ledger_key(args: argparse.Namespace) -> bytes | None:
+    if args.ledger_hmac_key_env is not None:
+        key = _hmac_key(args.ledger_hmac_key_env)
+        if not key:
+            raise ValueError("ledger HMAC key environment variable is empty or unset")
+        return key
+    if args.require_hmac:
+        raise ValueError("--require-hmac needs --ledger-hmac-key-env")
+    return None
+
+
+def _write_outputs(args: argparse.Namespace, report: dict, audit: dict, code: int) -> int:
+    audit.update(ok=report["ok"], trust_mode=report.get("trust_mode"), attested=report.get("attested"))
+    audit["findings"] = report["violations"]
+    if "error" in report:
+        audit["findings"] = [{"code": report["code"], "message": report["error"]}]
+    outputs = [
+        (args.summary_out, lambda path: write_summary(str(path), report)),
+    ]
+    if code != EXIT_USAGE:
+        outputs.extend([
+            (args.sarif_out, lambda path: _atomic_write(path, render_sarif(audit))),
+            (args.html_report, lambda path: _atomic_write(path, render_html(audit))),
+            (args.append_ledger, lambda path: append_ledger(path, audit, _ledger_key(args))),
+        ])
+    destinations = [Path(name) for name, _ in outputs if name is not None]
+    if args.append_ledger:
+        destinations.append(Path(args.append_ledger + ".lock"))
+    try:
+        distinct = {(p.parent.resolve(), p.name) for p in destinations}
+    except (OSError, RuntimeError) as exc:
+        print(sanitize_line(f"cannot resolve output path: {exc}"), file=sys.stderr)
+        return EXIT_BLOCK
+    if len(distinct) != len(destinations):
+        print("output paths and ledger lock must be distinct", file=sys.stderr)
+        return EXIT_BLOCK
+    for name, write in outputs:
+        if name is None:
+            continue
+        try:
+            write(Path(name))
+        except (OSError, ValueError) as exc:
+            print(sanitize_line(f"cannot write {name!r}: {exc}"), file=sys.stderr)
+            code = EXIT_BLOCK
+    return code
 
 
 def run_sign_receipt(args: argparse.Namespace) -> str:
@@ -1156,7 +1259,22 @@ def main(argv: list[str] | None = None) -> int:
     except UsageError as exc:
         print(f"{parser.prog}: error: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    audit = {}
     try:
+        if args.verify_ledger is not None:
+            if any((args.append_ledger, args.event_path, args.sign_receipt, args.summary_out,
+                    args.sarif_out, args.html_report, args.print_receipt_template,
+                    args.print_example_policy)):
+                raise UsageError("--verify-ledger is a standalone operation")
+            try:
+                count, tip = verify_ledger(Path(args.verify_ledger), _ledger_key(args))
+            except (OSError, ValueError) as exc:
+                print(sanitize_line(f"ledger verification failed: {exc}"), file=sys.stderr)
+                return EXIT_BLOCK
+            print(f"Verified {count} entries. Latest hash {tip}")
+            return EXIT_PASS
+        if (args.require_hmac or args.ledger_hmac_key_env is not None) and not args.append_ledger:
+            raise UsageError("ledger key options require --append-ledger or --verify-ledger")
         if args.print_receipt_template:
             print("Standard change:")
             print(RECEIPT_TEMPLATE)
@@ -1169,12 +1287,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.sign_receipt:
             print(run_sign_receipt(args), end="")
             return EXIT_PASS
-        code, report = run_gate(args)
+        collect = args.sarif_out or args.html_report or args.append_ledger
+        code, report = run_gate(args, audit if collect else None)
     except UsageError as exc:
         report = {"ok": False, "code": "usage_error", "violations": [], "error": str(exc)}
         code = EXIT_USAGE
-    if args.summary_out:
-        write_summary(args.summary_out, report)
+    code = _write_outputs(args, report, audit, code)
     if args.format == "json":
         print(_dump_safe_json(report, compact=False))
     else:

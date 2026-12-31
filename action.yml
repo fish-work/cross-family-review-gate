@@ -42,6 +42,14 @@ inputs:
       used to verify attestation_sig (default REVIEW_GATE_HMAC_KEY).
     required: false
     default: "REVIEW_GATE_HMAC_KEY"
+  "sarif-out":
+    description: Optional trusted path for the SARIF 2.1.0 scan.
+    required: false
+    default: ""
+  "html-report":
+    description: Optional trusted path for the offline audit report.
+    required: false
+    default: ""
 
 outputs:
   ok:
@@ -50,6 +58,12 @@ outputs:
   summary-json:
     description: Full JSON report of the gate run (also produced on failure).
     value: ${{ steps.gate.outputs.summary-json }}
+  "sarif-file":
+    description: Path of the requested SARIF scan.
+    value: ${{ steps.gate.outputs.sarif-file }}
+  "html-report-file":
+    description: Path of the requested offline audit report.
+    value: ${{ steps.gate.outputs.html-report-file }}
 
 runs:
   using: composite
@@ -94,6 +108,8 @@ runs:
         INPUT_FORMAT: ${{ inputs.format }}
         INPUT_TRUST_MODE: ${{ inputs.trust-mode }}
         INPUT_HMAC_KEY_ENV: ${{ inputs.hmac-key-env }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif-out }}
+        INPUT_HTML_REPORT: ${{ inputs.html-report }}
       run: |
         args=(
           --repo-dir "$GITHUB_WORKSPACE"
@@ -115,6 +131,18 @@ runs:
         if [ -n "$INPUT_MAX_UNAPPROVED_LINES" ]; then
           args+=(--max-unapproved-lines "$INPUT_MAX_UNAPPROVED_LINES")
         fi
+        for path in "$INPUT_SARIF_OUT" "$INPUT_HTML_REPORT"; do
+          if [[ "$path" == *$'\n'* || "$path" == *$'\r'* ]]; then
+            echo "Report paths must be single-line values" >&2
+            exit 1
+          fi
+        done
+        if [ -n "$INPUT_SARIF_OUT" ]; then
+          args+=(--sarif-out "$INPUT_SARIF_OUT")
+        fi
+        if [ -n "$INPUT_HTML_REPORT" ]; then
+          args+=(--html-report "$INPUT_HTML_REPORT")
+        fi
         # Workflow commands emitted after this token are ignored until the matching
         # token re-enables them, so PR-controlled text cannot forge commands.
         stop_token="stop-review-gate-$(python3 -B -c 'import secrets; print(secrets.token_hex(16))')"
@@ -128,6 +156,12 @@ runs:
         delimiter="review-gate-$(python3 -B -c 'import secrets; print(secrets.token_hex(16))')"
         {
           echo "ok=$([ "$status" -eq 0 ] && echo true || echo false)"
+          if [[ -s "$INPUT_SARIF_OUT" && ! -L "$INPUT_SARIF_OUT" ]]; then
+            printf 'sarif-file=%s\n' "$INPUT_SARIF_OUT"
+          fi
+          if [[ -s "$INPUT_HTML_REPORT" && ! -L "$INPUT_HTML_REPORT" ]]; then
+            printf 'html-report-file=%s\n' "$INPUT_HTML_REPORT"
+          fi
           echo "summary-json<<${delimiter}"
           cat "$SUMMARY_FILE"
           echo "${delimiter}"
